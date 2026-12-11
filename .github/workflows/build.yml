@@ -1,109 +1,162 @@
-name: CI
+name: Build iOS
 
 on:
   push:
-    branches: [ master ]
-
+    branches: [master]
   workflow_dispatch:
+    inputs:
+      codesigning_type:
+        description: Signing mode for this build
+        type: choice
+        default: unsigned
+        options:
+          - unsigned
+          - development
+          - adhoc
+          - appstore
+          - enterprise
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
-    runs-on: macos-13
+    # Set MACOS_RUNNER in repository variables to use a different runner label.
+    runs-on: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
+    timeout-minutes: 360
+    env:
+      # Manual selection wins. For push builds, set the CODESIGNING_TYPE
+      # repository variable to development/adhoc/appstore/enterprise to sign.
+      CODESIGNING_TYPE: ${{ inputs.codesigning_type || vars.CODESIGNING_TYPE || 'unsigned' }}
+      TELEGRAM_BAZEL_CACHE_HOST: ${{ vars.TELEGRAM_BAZEL_CACHE_HOST }}
 
     steps:
-      - uses: actions/checkout@v2
+      - name: Checkout source and submodules
+        uses: actions/checkout@v4
         with:
-          submodules: 'recursive'
-          fetch-depth: '0'
+          submodules: recursive
+          # The build number is derived from the full commit count.
+          fetch-depth: 0
 
-      - name: Set active Xcode path
+      - name: Select the required Xcode
+        env:
+          XCODE_APP: ${{ vars.XCODE_APP }}
         run: |
-          XCODE_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["xcode"]);')
-          sudo xcode-select -s /Applications/Xcode_$XCODE_VERSION.app/Contents/Developer
+          set -euo pipefail
+          XCODE_VERSION="$(python3 -c 'import json; print(json.load(open("versions.json"))["xcode"])')"
+          XCODE_APP="${XCODE_APP:-/Applications/Xcode_${XCODE_VERSION}.app}"
+          if [ ! -d "$XCODE_APP/Contents/Developer" ]; then
+            echo "::error::Xcode $XCODE_VERSION is required, but $XCODE_APP does not exist."
+            echo "Installed Xcode applications:"
+            ls -d /Applications/Xcode*.app 2>/dev/null || true
+            echo "Use a runner image with Xcode $XCODE_VERSION, or set the XCODE_APP repository variable."
+            exit 1
+          fi
+          sudo xcode-select --switch "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
 
-      - name: Create canonical source directory
+      - name: Build Telegram
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_TEAM_ID: ${{ secrets.TELEGRAM_TEAM_ID }}
+          TELEGRAM_BUNDLE_ID: ${{ secrets.TELEGRAM_BUNDLE_ID }}
+          TELEGRAM_APPSTORE_ID: ${{ vars.TELEGRAM_APPSTORE_ID }}
+          CODESIGNING_REPOSITORY: ${{ secrets.CODESIGNING_REPOSITORY }}
+          CODESIGNING_PRIVATE_KEY: ${{ secrets.CODESIGNING_PRIVATE_KEY }}
+          TELEGRAM_CODESIGNING_GIT_PASSWORD: ${{ secrets.CODESIGNING_GIT_PASSWORD }}
         run: |
-          set -x
-          sudo mkdir -p /Users/Shared
-          cp -R $GITHUB_WORKSPACE /Users/Shared/
-          mv /Users/Shared/$(basename $GITHUB_WORKSPACE) /Users/Shared/telegram-ios
+          set -euo pipefail
 
-      - name: Build the App
-        run: |
-          set -x
-
-          # source code paths are included in the final binary, so we need to make them stable across builds
-          SOURCE_DIR=/Users/Shared/telegram-ios
-
-          # use canonical bazel root
-          BAZEL_USER_ROOT="/private/var/tmp/_bazel_containerhost"
-
-          cd $SOURCE_DIR
+          case "$CODESIGNING_TYPE" in
+            unsigned|development|adhoc|appstore|enterprise) ;;
+            *)
+              echo "::error::Unsupported CODESIGNING_TYPE: $CODESIGNING_TYPE"
+              exit 1
+              ;;
+          esac
 
           BUILD_NUMBER_OFFSET="$(cat build_number_offset)"
+          COMMIT_COUNT="$(git rev-list --count HEAD)"
+          BUILD_NUMBER="$((COMMIT_COUNT + BUILD_NUMBER_OFFSET))"
+          APP_VERSION="$(python3 -c 'import json; print(json.load(open("versions.json"))["app"])')"
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+          echo "ARTIFACT_NAME=Telegram-${CODESIGNING_TYPE}-${BUILD_NUMBER}" >> "$GITHUB_ENV"
 
-          export APP_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["app"]);')
-          export COMMIT_COUNT=$(git rev-list --count HEAD)
-          export COMMIT_COUNT="$(($COMMIT_COUNT+$BUILD_NUMBER_OFFSET))"
-          export BUILD_NUMBER="$COMMIT_COUNT"
-          echo "BUILD_NUMBER=$(echo $BUILD_NUMBER)" >> $GITHUB_ENV
-          echo "APP_VERSION=$(echo $APP_VERSION)" >> $GITHUB_ENV
+          if [ "$CODESIGNING_TYPE" = "unsigned" ]; then
+            CONFIGURATION_PATH="build-system/appstore-configuration.json"
+            CODESIGNING_PATH="build-system/fake-codesigning"
+          else
+            for REQUIRED_NAME in \
+              TELEGRAM_API_ID \
+              TELEGRAM_API_HASH \
+              TELEGRAM_TEAM_ID \
+              TELEGRAM_BUNDLE_ID \
+              CODESIGNING_REPOSITORY \
+              CODESIGNING_PRIVATE_KEY \
+              TELEGRAM_CODESIGNING_GIT_PASSWORD; do
+              if [ -z "${!REQUIRED_NAME:-}" ]; then
+                echo "::error::The $REQUIRED_NAME secret is required for a $CODESIGNING_TYPE build."
+                exit 1
+              fi
+            done
 
-          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+            CONFIGURATION_PATH="$RUNNER_TEMP/telegram-configuration.json"
+            CODESIGNING_PATH="$RUNNER_TEMP/telegram-codesigning"
+            python3 .github/scripts/prepare_signed_build.py \
+              --codesigning-type "$CODESIGNING_TYPE" \
+              --configuration-output "$CONFIGURATION_PATH" \
+              --codesigning-output "$CODESIGNING_PATH" \
+              --work-directory "$RUNNER_TEMP/telegram-codesigning-workdir"
+          fi
+
+          python3 build-system/Make/ImportCertificates.py \
+            --path "$CODESIGNING_PATH/certs"
+
+          if [ -n "${TELEGRAM_BAZEL_CACHE_HOST:-}" ]; then
+            CACHE_ARGUMENTS=(--cacheHost "$TELEGRAM_BAZEL_CACHE_HOST")
+          else
+            CACHE_ARGUMENTS=(--cacheDir "$HOME/telegram-bazel-cache")
+          fi
+
           python3 -u build-system/Make/Make.py \
-            --bazelUserRoot="$BAZEL_USER_ROOT" \
+            --bazelUserRoot="$RUNNER_TEMP/bazel-user-root" \
+            "${CACHE_ARGUMENTS[@]}" \
             build \
-            --configurationPath="build-system/appstore-configuration.json" \
-            --codesigningInformationPath=build-system/fake-codesigning \
+            --configurationPath="$CONFIGURATION_PATH" \
+            --codesigningInformationPath="$CODESIGNING_PATH" \
             --configuration=release_arm64 \
-            --buildNumber="$BUILD_NUMBER"
+            --buildNumber="$BUILD_NUMBER" \
+            --outputBuildArtifactsPath=build/artifacts
 
-          # collect ipa
-          OUTPUT_PATH="build/artifacts"
-          rm -rf "$OUTPUT_PATH"
-          mkdir -p "$OUTPUT_PATH"
-          for f in bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/Telegram.ipa; do
-            cp "$f" $OUTPUT_PATH/
-          done
+          {
+            echo "## Telegram iOS build"
+            echo "- Version: $APP_VERSION ($BUILD_NUMBER)"
+            echo "- Signing mode: $CODESIGNING_TYPE"
+            if [ "$CODESIGNING_TYPE" = "unsigned" ]; then
+              echo "- The IPA uses the repository's fake signing data and is not ready for device installation or App Store distribution."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
-          # collect dsym
-          mkdir -p build/DSYMs
-          for f in bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/*.dSYM; do
-            cp -R "$f" build/DSYMs/
-          done
-          zip -r "./$OUTPUT_PATH/Telegram.DSYMs.zip" build/DSYMs 1>/dev/null
-
-      - name: Create Release
-        id: create_release
-        uses: actions/create-release@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Upload IPA and dSYMs
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: build-${{ env.BUILD_NUMBER }}
-          release_name: Telegram ${{ env.APP_VERSION }} (${{ env.BUILD_NUMBER }})
-          body: |
-            An unsigned build of Telegram for iOS ${{ env.APP_VERSION }} (${{ env.BUILD_NUMBER }})
-          draft: false
-          prerelease: false
+          name: ${{ env.ARTIFACT_NAME }}
+          path: |
+            build/artifacts/Telegram.ipa
+            build/artifacts/Telegram.DSYMs.zip
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Upload Release IPA
-        id: upload-release-ipa 
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: /Users/Shared/telegram-ios/build/artifacts/Telegram.ipa
-          asset_name: Telegram.ipa
-          asset_content_type: application/zip
-
-      - name: Upload Release DSYM
-        id: upload-release-dsym 
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: /Users/Shared/telegram-ios/build/artifacts/Telegram.DSYMs.zip
-          asset_name: Telegram.DSYMs.zip
-          asset_content_type: application/zip
+      - name: Clean up signing material
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/telegram-codesigning" \
+            "$RUNNER_TEMP/telegram-codesigning-workdir"
+          rm -f "$RUNNER_TEMP/telegram-configuration.json"
+          security delete-keychain temp.keychain 2>/dev/null || true
