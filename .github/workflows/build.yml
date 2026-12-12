@@ -90,13 +90,9 @@ jobs:
           echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
           echo "ARTIFACT_NAME=Telegram-${CODESIGNING_TYPE}-${BUILD_NUMBER}" >> "$GITHUB_ENV"
 
-          PROVISIONING_ARGUMENTS=()
           if [ "$CODESIGNING_TYPE" = "unsigned" ]; then
             CONFIGURATION_PATH="build-system/appstore-configuration.json"
             CODESIGNING_PATH="build-system/fake-codesigning"
-            # The bundled fake profiles are only configuration inputs. Passing
-            # them to app targets makes Bazel reject their expired dates.
-            PROVISIONING_ARGUMENTS=(--disableProvisioningProfiles)
           else
             for REQUIRED_NAME in \
               TELEGRAM_API_ID \
@@ -137,7 +133,6 @@ jobs:
             --configurationPath="$CONFIGURATION_PATH" \
             --codesigningInformationPath="$CODESIGNING_PATH" \
             --configuration=release_arm64 \
-            "${PROVISIONING_ARGUMENTS[@]}" \
             --buildNumber="$BUILD_NUMBER" \
             --outputBuildArtifactsPath=build/artifacts
 
