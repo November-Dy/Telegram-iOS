@@ -26,7 +26,9 @@ concurrency:
 jobs:
   build:
     # Set MACOS_RUNNER in repository variables to use a different runner label.
-    runs-on: ${{ vars.MACOS_RUNNER || 'macos-latest' }}
+    # xcode-27 includes the Xcode 27.1 required by versions.json; macos-latest
+    # currently points to macOS 26 and only provides Xcode 26.
+    runs-on: ${{ vars.MACOS_RUNNER || 'xcode-27' }}
     timeout-minutes: 360
     env:
       # Manual selection wins. For push builds, set the CODESIGNING_TYPE
